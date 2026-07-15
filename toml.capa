@@ -1,0 +1,388 @@
+// capa_toml.toml
+//
+// The structural parser and the public entry point. `parse` turns a
+// TOML v1.0.0 document into a `TomlValue` tree whose top is a table,
+// or a `TomlError` describing the first problem. It is a pure
+// function: no capabilities, no unsafe. `capa --manifest toml.capa`
+// proves the empty surface.
+//
+// Structure is assembled through a `Builder`, which owns the growing
+// root table and a small amount of bookkeeping needed to enforce the
+// semantic rules TOML (and the `tomllib` oracle) require:
+//
+//   - a key defined twice is an error;
+//   - a `[table]` header defined twice is an error;
+//   - mixing `[a]` and `[[a]]` on the same name is an error;
+//   - an inline table or inline array is closed: a later header or
+//     dotted key cannot reach inside it.
+//
+// The bookkeeping keys tables by an injective ENCODED PATH so that
+// array-of-tables elements are tracked per element (each `[[a]]`
+// element gets its own `...A<index>` suffix), not merged by name.
+
+import capa_toml.value
+import capa_toml.scan
+
+// -----------------------------------------------------------------
+// Public entry point.
+// -----------------------------------------------------------------
+
+/// Parse a TOML v1.0.0 document. The result is always a top-level
+/// table on success; on failure it carries the first `TomlError`.
+pub fun parse(text: String) -> Result<TomlValue, TomlError>
+    let cur = new_cursor(text)
+    let root: Map<String, TomlValue> = new_map()
+    let b = Builder {
+        root: root,
+        cur_map: root,
+        cur_prefix: "",
+        explicit: empty_str_set(),
+        arrays: empty_str_set(),
+        frozen: empty_str_set()
+    }
+    while true
+        cur.skip_blank()?
+        if cur.at_end()
+            return Ok(TTable(root))
+        if cur.peek() == "["
+            parse_header(cur, b)?
+        else
+            parse_keyval(cur, b)?
+    return Ok(TTable(root))
+
+// -----------------------------------------------------------------
+// The build state.
+// -----------------------------------------------------------------
+
+type Builder {
+    root: Map<String, TomlValue>,
+    cur_map: Map<String, TomlValue>,
+    cur_prefix: String,
+    explicit: Set<String>,
+    arrays: Set<String>,
+    frozen: Set<String>
+}
+
+fun empty_str_set() -> Set<String>
+    let s: Set<String> = new_set()
+    return s
+
+// -----------------------------------------------------------------
+// Line parsers: headers and key/value pairs.
+// -----------------------------------------------------------------
+
+fun parse_header(cur: Cursor, b: Builder) -> Result<Unit, TomlError>
+    let line = cur.line
+    let col = cur.col
+    cur.bump()
+    if cur.peek() == "["
+        cur.bump()
+        cur.skip_inline_ws()
+        let keys = parse_key(cur)?
+        cur.skip_inline_ws()
+        if cur.peek() != "]"
+            return Err(cur.error("expected ']]' to close array-of-tables header"))
+        cur.bump()
+        if cur.peek() != "]"
+            return Err(cur.error("expected ']]' to close array-of-tables header"))
+        cur.bump()
+        apply_aot(b, keys, line, col)?
+    else
+        cur.skip_inline_ws()
+        let keys = parse_key(cur)?
+        cur.skip_inline_ws()
+        if cur.peek() != "]"
+            return Err(cur.error("expected ']' to close table header"))
+        cur.bump()
+        apply_header(b, keys, line, col)?
+    return finish_line(cur)
+
+fun parse_keyval(cur: Cursor, b: Builder) -> Result<Unit, TomlError>
+    let line = cur.line
+    let col = cur.col
+    let keys = parse_key(cur)?
+    cur.skip_inline_ws()
+    if cur.peek() != "="
+        return Err(cur.error("expected '=' after key"))
+    cur.bump()
+    cur.skip_inline_ws()
+    let v = parse_value(cur)?
+    apply_keyval(b, keys, v, line, col)?
+    return finish_line(cur)
+
+/// After a statement, allow trailing whitespace and a comment, then
+/// require the line to end (newline or end of input). Trailing junk
+/// on the line is an error.
+fun finish_line(cur: Cursor) -> Result<Unit, TomlError>
+    cur.skip_inline_ws()
+    cur.skip_comment()?
+    if cur.at_end()
+        return Ok(())
+    let c = cur.peek()
+    if c == "\n"
+        cur.bump()
+        return Ok(())
+    if c == "\r"
+        cur.bump()
+        if cur.peek() == "\n"
+            cur.bump()
+        return Ok(())
+    return Err(cur.error("unexpected trailing characters after value"))
+
+// -----------------------------------------------------------------
+// Keys and values.
+// -----------------------------------------------------------------
+
+/// Parse a (possibly dotted) key into its sequence of simple keys.
+fun parse_key(cur: Cursor) -> Result<List<String>, TomlError>
+    let keys: List<String> = []
+    while true
+        cur.skip_inline_ws()
+        let k = parse_simple_key(cur)?
+        keys.push(k)
+        cur.skip_inline_ws()
+        if cur.peek() == "."
+            cur.bump()
+        else
+            return Ok(keys)
+    return Ok(keys)
+
+fun parse_simple_key(cur: Cursor) -> Result<String, TomlError>
+    let c = cur.peek()
+    if c == "\"" or c == "'"
+        return scan_string_raw(cur)
+    if is_bare_key_char(c)
+        return Ok(scan_bare_key(cur))
+    return Err(cur.error("expected a key"))
+
+/// Parse a single value: a string, array, inline table, or a
+/// boolean / datetime / number atom.
+fun parse_value(cur: Cursor) -> Result<TomlValue, TomlError>
+    let c = cur.peek()
+    if c == "\"" or c == "'"
+        return Ok(TStr(scan_string_raw(cur)?))
+    if c == "["
+        return parse_array(cur)
+    if c == "{"
+        return parse_inline_table(cur)
+    return scan_atom(cur)
+
+/// Arrays may span multiple lines, hold mixed types, and carry a
+/// trailing comma.
+fun parse_array(cur: Cursor) -> Result<TomlValue, TomlError>
+    cur.bump()
+    let items: List<TomlValue> = []
+    while true
+        cur.skip_blank()?
+        if cur.peek() == "]"
+            cur.bump()
+            return Ok(TArray(items))
+        if cur.at_end()
+            return Err(cur.error("unterminated array"))
+        let v = parse_value(cur)?
+        items.push(v)
+        cur.skip_blank()?
+        let c = cur.peek()
+        if c == ","
+            cur.bump()
+        elif c == "]"
+            cur.bump()
+            return Ok(TArray(items))
+        else
+            return Err(cur.error("expected ',' or ']' in array"))
+    return Ok(TArray(items))
+
+/// Inline tables must stay on a single line and forbid a trailing
+/// comma (TOML v1.0.0). Both fall out of the fact that only inline
+/// whitespace is skipped between entries: a newline or a comma
+/// before `}` lands on a non-key character and errors.
+fun parse_inline_table(cur: Cursor) -> Result<TomlValue, TomlError>
+    let line = cur.line
+    let col = cur.col
+    cur.bump()
+    let m: Map<String, TomlValue> = new_map()
+    cur.skip_inline_ws()
+    if cur.peek() == "}"
+        cur.bump()
+        return Ok(TTable(m))
+    while true
+        cur.skip_inline_ws()
+        let keys = parse_key(cur)?
+        cur.skip_inline_ws()
+        if cur.peek() != "="
+            return Err(cur.error("expected '=' in inline table"))
+        cur.bump()
+        cur.skip_inline_ws()
+        let v = parse_value(cur)?
+        insert_into(m, keys, v, line, col)?
+        cur.skip_inline_ws()
+        let c = cur.peek()
+        if c == ","
+            cur.bump()
+        elif c == "}"
+            cur.bump()
+            return Ok(TTable(m))
+        else
+            return Err(cur.error("expected ',' or '}' in inline table"))
+    return Ok(TTable(m))
+
+/// Insert a dotted key into a plain map (used for inline tables,
+/// which are self-contained: no cross-statement bookkeeping, just a
+/// local duplicate-key and non-table check).
+fun insert_into(m: Map<String, TomlValue>, keys: List<String>, v: TomlValue, line: Int, col: Int) -> Result<Unit, TomlError>
+    var node = m
+    let (head, last) = split_last(keys)
+    for k in head
+        if node.contains_key(k)
+            match node.get(k).unwrap()
+                TTable(inner) -> node = inner
+                _ -> return Err(TomlError { message: "cannot extend non-table key '${k}'", line: line, col: col })
+        else
+            let inner: Map<String, TomlValue> = new_map()
+            node.set(k, TTable(inner))
+            node = inner
+    if node.contains_key(last)
+        return Err(TomlError { message: "duplicate key '${last}'", line: line, col: col })
+    node.set(last, v)
+    return Ok(())
+
+// -----------------------------------------------------------------
+// Applying headers, array-of-tables, and key/value pairs to the
+// growing tree, with the semantic-rule bookkeeping.
+// -----------------------------------------------------------------
+
+/// The result of `navigate`: the innermost map reached and the
+/// encoded path that reaches it. A named struct rather than a
+/// `(Map, String)` tuple, because a heterogeneous tuple carrying a
+/// map that crosses the `?` operator triggers an invalid-Wasm
+/// codegen bug in the current released backend; struct-pattern
+/// destructure lowers through a working path.
+type NavResult {
+    node: Map<String, TomlValue>,
+    enc: String
+}
+
+/// Navigate from `start` through every key in `keys`, creating
+/// implicit tables for missing segments and descending into the last
+/// element of an array-of-tables. Returns the innermost map and the
+/// encoded path that reaches it.
+fun navigate(b: Builder, start: Map<String, TomlValue>, start_prefix: String, keys: List<String>, line: Int, col: Int) -> Result<NavResult, TomlError>
+    var node = start
+    var enc = start_prefix
+    for k in keys
+        enc = "${enc}K${k.length()}:${k}"
+        if node.contains_key(k)
+            match node.get(k).unwrap()
+                TTable(inner) ->
+                    if b.frozen.contains(enc)
+                        return Err(TomlError { message: "cannot extend inline value '${k}'", line: line, col: col })
+                    node = inner
+                TArray(items) ->
+                    if not b.arrays.contains(enc)
+                        return Err(TomlError { message: "cannot use array '${k}' as a table", line: line, col: col })
+                    let idx = items.length() - 1
+                    enc = "${enc}A${idx}"
+                    match items.get(idx).unwrap()
+                        TTable(inner) -> node = inner
+                        _ -> return Err(TomlError { message: "malformed array of tables '${k}'", line: line, col: col })
+                _ -> return Err(TomlError { message: "cannot use '${k}' as a table", line: line, col: col })
+        else
+            let inner: Map<String, TomlValue> = new_map()
+            node.set(k, TTable(inner))
+            node = inner
+    return Ok(NavResult { node: node, enc: enc })
+
+fun apply_header(b: Builder, keys: List<String>, line: Int, col: Int) -> Result<Unit, TomlError>
+    let (head, last) = split_last(keys)
+    let nav = navigate(b, b.root, "", head, line, col)?
+    let parent = nav.node
+    let enc = "${nav.enc}K${last.length()}:${last}"
+    if parent.contains_key(last)
+        match parent.get(last).unwrap()
+            TTable(inner) ->
+                if b.explicit.contains(enc)
+                    return Err(TomlError { message: "table '${dotted(keys)}' is defined more than once", line: line, col: col })
+                if b.frozen.contains(enc)
+                    return Err(TomlError { message: "cannot extend inline table '${dotted(keys)}'", line: line, col: col })
+                b.explicit.add(enc)
+                b.cur_map = inner
+                b.cur_prefix = enc
+            _ -> return Err(TomlError { message: "key '${dotted(keys)}' is already defined and is not a table", line: line, col: col })
+    else
+        let inner: Map<String, TomlValue> = new_map()
+        parent.set(last, TTable(inner))
+        b.explicit.add(enc)
+        b.cur_map = inner
+        b.cur_prefix = enc
+    return Ok(())
+
+fun apply_aot(b: Builder, keys: List<String>, line: Int, col: Int) -> Result<Unit, TomlError>
+    let (head, last) = split_last(keys)
+    let nav = navigate(b, b.root, "", head, line, col)?
+    let parent = nav.node
+    let enc = "${nav.enc}K${last.length()}:${last}"
+    if parent.contains_key(last)
+        match parent.get(last).unwrap()
+            TArray(items) ->
+                if not b.arrays.contains(enc)
+                    return Err(TomlError { message: "'${dotted(keys)}' was not defined as an array of tables", line: line, col: col })
+                let inner: Map<String, TomlValue> = new_map()
+                items.push(TTable(inner))
+                b.cur_map = inner
+                b.cur_prefix = "${enc}A${items.length() - 1}"
+            _ -> return Err(TomlError { message: "'${dotted(keys)}' is already defined and is not an array of tables", line: line, col: col })
+    else
+        let items: List<TomlValue> = []
+        let inner: Map<String, TomlValue> = new_map()
+        items.push(TTable(inner))
+        parent.set(last, TArray(items))
+        b.arrays.add(enc)
+        b.cur_map = inner
+        b.cur_prefix = "${enc}A0"
+    return Ok(())
+
+fun apply_keyval(b: Builder, keys: List<String>, v: TomlValue, line: Int, col: Int) -> Result<Unit, TomlError>
+    let (head, last) = split_last(keys)
+    let nav = navigate(b, b.cur_map, b.cur_prefix, head, line, col)?
+    let container = nav.node
+    let enc = "${nav.enc}K${last.length()}:${last}"
+    if container.contains_key(last)
+        return Err(TomlError { message: "duplicate key '${dotted(keys)}'", line: line, col: col })
+    container.set(last, v)
+    if is_container_value(v)
+        b.frozen.add(enc)
+    return Ok(())
+
+/// An inline table or inline array is frozen once inserted: later
+/// headers and dotted keys may not reach inside it.
+fun is_container_value(v: TomlValue) -> Bool
+    return match v
+        TTable(_) -> true
+        TArray(_) -> true
+        _         -> false
+
+// -----------------------------------------------------------------
+// Small helpers.
+// -----------------------------------------------------------------
+
+/// Split a non-empty key list into (all-but-last, last).
+fun split_last(keys: List<String>) -> (List<String>, String)
+    let head: List<String> = []
+    let n = keys.length()
+    var i = 0
+    while i < n - 1
+        head.push(keys[i])
+        i = i + 1
+    return (head, keys[n - 1])
+
+/// Join simple keys with `.` for human-readable error messages.
+fun dotted(keys: List<String>) -> String
+    var out = ""
+    var first = true
+    for k in keys
+        if first
+            out = k
+            first = false
+        else
+            out = "${out}.${k}"
+    return out

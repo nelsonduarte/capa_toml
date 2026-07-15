@@ -1,0 +1,133 @@
+// example.capa
+//
+// A runnable tour of capa_toml. Parses a small configuration and
+// reads values back through the accessors, then shows the two error
+// paths (a parse error, and a datetime surfaced as its raw token).
+//
+//   capa --run example.capa
+//   capa --wasm --run example.capa   # byte-identical output
+//
+// The library is pure: this file's only capability is the `Stdio` it
+// uses to print. `capa --manifest example.capa` shows the parser
+// itself declares nothing.
+
+import capa_toml.toml
+import capa_toml.value
+
+fun config() -> String
+    return join([
+        "title = \"My Service\"",
+        "port = 8080",
+        "debug = false",
+        "ratio = 0.85",
+        "tags = [\"web\", \"api\"]",
+        "created = 2026-07-15T09:30:00Z",
+        "",
+        "[database]",
+        "host = \"localhost\"",
+        "opts = { pool = 10, ssl = true }",
+        "",
+        "[[route]]",
+        "path = \"/health\"",
+        "",
+        "[[route]]",
+        "path = \"/metrics\""
+    ])
+
+fun main(stdio: Stdio)
+    match parse(config())
+        Err(e) -> stdio.eprintln("parse error: ${error_string(e)}")
+        Ok(root) ->
+            // Scalars.
+            stdio.println("title: ${string_or(root, "title", "?")}")
+            stdio.println("port: ${int_or(root, "port", 0)}")
+            stdio.println("debug: ${bool_or(root, "debug", false)}")
+
+            // A nested value through a dotted path.
+            stdio.println("db.host: ${dotted_str(root, "database.host")}")
+            stdio.println("db.pool: ${dotted_int(root, "database.opts.pool")}")
+
+            // An array.
+            match root.get("tags")
+                Some(v) -> match v.as_array()
+                    Some(xs) ->
+                        stdio.println("tags (${xs.length()}):")
+                        for tag in xs
+                            stdio.println("  - ${as_str_or(tag)}")
+                    None -> stdio.println("tags is not an array")
+                None -> stdio.println("(no tags)")
+
+            // An array of tables.
+            match root.get("route")
+                Some(v) -> match v.as_array()
+                    Some(routes) ->
+                        stdio.println("routes (${routes.length()}):")
+                        for r in routes
+                            stdio.println("  - ${field_str(r, "path")}")
+                    None -> stdio.println("route is not an array")
+                None -> stdio.println("(no routes)")
+
+            // A datetime is surfaced as its RAW token, not a typed
+            // date: capa_toml has no calendar dependency.
+            match root.get("created")
+                Some(v) -> match v.as_datetime()
+                    Some(raw) -> stdio.println("created (raw datetime): ${raw}")
+                    None -> stdio.println("created is not a datetime")
+                None -> stdio.println("(no created)")
+
+    // The error path: a malformed document returns a positioned error.
+    match parse("a = ")
+        Ok(_) -> stdio.println("unexpected success")
+        Err(e) -> stdio.println("expected error: ${error_string(e)}")
+
+fun join(xs: List<String>) -> String
+    var out = ""
+    var first = true
+    for x in xs
+        if first
+            out = x
+            first = false
+        else
+            out = "${out}\n${x}"
+    return out
+
+fun string_or(root: TomlValue, key: String, dflt: String) -> String
+    return match root.get(key)
+        Some(v) -> as_str_or(v)
+        None -> dflt
+
+fun int_or(root: TomlValue, key: String, dflt: Int) -> Int
+    return match root.get(key)
+        Some(v) -> match v.as_int()
+            Some(n) -> n
+            None -> dflt
+        None -> dflt
+
+fun bool_or(root: TomlValue, key: String, dflt: Bool) -> Bool
+    return match root.get(key)
+        Some(v) -> match v.as_bool()
+            Some(b) -> b
+            None -> dflt
+        None -> dflt
+
+fun dotted_str(root: TomlValue, path: String) -> String
+    return match root.get_path(path)
+        Some(v) -> as_str_or(v)
+        None -> "?"
+
+fun dotted_int(root: TomlValue, path: String) -> Int
+    return match root.get_path(path)
+        Some(v) -> match v.as_int()
+            Some(n) -> n
+            None -> -1
+        None -> -1
+
+fun field_str(v: TomlValue, key: String) -> String
+    return match v.get(key)
+        Some(inner) -> as_str_or(inner)
+        None -> "?"
+
+fun as_str_or(v: TomlValue) -> String
+    return match v.as_str()
+        Some(s) -> s
+        None -> "(not a string)"

@@ -1,0 +1,620 @@
+// capa_toml.scan
+//
+// The character cursor and the lexical scanners: strings (all four
+// forms), numbers (decimal / hex / octal / binary integers and
+// floats including inf and nan), booleans, and the raw datetime
+// token. Everything here is a pure function; no capabilities, no
+// unsafe.
+//
+// The cursor holds the input as a `List<String>` of one-code-point
+// strings so indexing is by code point on both backends. Positions
+// (`line`, `col`) are tracked as the cursor advances so a
+// `TomlError` can point at where a problem was detected.
+//
+// Unicode escapes (`\uXXXX`, `\UXXXXXXXX`) and the `\b` / `\f`
+// escapes need to turn a code-point number into a real character.
+// Capa exposes no `chr`, so `char_from_codepoint` builds a tiny JSON
+// string and decodes it with the built-in `parse_json`, which maps
+// `\u` escapes (and surrogate pairs, for astral code points) to the
+// actual character identically on both backends. This keeps the
+// library pure: `parse_json` needs no capability.
+
+import capa_toml.value
+
+// Largest value a Capa `Int` (signed 64-bit) can hold. A TOML
+// integer literal above this is rejected as out-of-range rather
+// than parsed to a value that would trap the Wasm backend.
+const MAX_I64: Int = 9223372036854775807
+
+const DEC_DIGITS: String = "0123456789"
+const HEX_DIGITS: String = "0123456789abcdefABCDEF"
+const OCT_DIGITS: String = "01234567"
+const BIN_DIGITS: String = "01"
+const BARE_KEY_CHARS: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+
+// -----------------------------------------------------------------
+// The cursor.
+// -----------------------------------------------------------------
+
+pub type Cursor {
+    chars: List<String>,
+    pos: Int,
+    len: Int,
+    line: Int,
+    col: Int
+}
+
+/// Explode `text` into one-code-point strings and wrap a fresh
+/// cursor positioned at the start.
+pub fun new_cursor(text: String) -> Cursor
+    let cs = to_chars(text)
+    return Cursor { chars: cs, pos: 0, len: cs.length(), line: 1, col: 1 }
+
+/// The list of one-code-point strings that make up `s`.
+pub fun to_chars(s: String) -> List<String>
+    let out: List<String> = []
+    var i = 0
+    let n = s.length()
+    while i < n
+        match s.char_at(i)
+            Some(c) -> out.push(c)
+            None    -> out.push("")
+        i = i + 1
+    return out
+
+impl Cursor
+    /// The current character, or `""` at end of input.
+    pub fun peek(self) -> String
+        if self.pos < self.len
+            return self.chars[self.pos]
+        return ""
+
+    /// The character `k` positions ahead, or `""` past the end.
+    pub fun peek_at(self, k: Int) -> String
+        let i = self.pos + k
+        if i < self.len
+            return self.chars[i]
+        return ""
+
+    /// True once the cursor has consumed all input.
+    pub fun at_end(self) -> Bool
+        return self.pos >= self.len
+
+    /// Consume and return the current character (advancing line/col).
+    pub fun advance(self) -> String
+        if self.pos >= self.len
+            return ""
+        let c = self.chars[self.pos]
+        self.pos = self.pos + 1
+        if c == "\n"
+            self.line = self.line + 1
+            self.col = 1
+        else
+            self.col = self.col + 1
+        return c
+
+    /// Advance one character, discarding it. A Unit-returning wrapper
+    /// so a skipped character is never left as a bare, value-producing
+    /// expression statement (the `let _` binding forces the discard).
+    pub fun bump(self)
+        let _ = self.advance()
+
+    /// Skip spaces and tabs on the current line (never a newline).
+    pub fun skip_inline_ws(self)
+        while self.peek() == " " or self.peek() == "\t"
+            self.bump()
+
+    /// Skip a `#` comment to the end of the current line, if one is
+    /// present (does not consume the newline itself). A control
+    /// character other than tab is forbidden inside a comment (TOML
+    /// v1.0.0), so hitting one is a clean `TomlError`; the comment ends
+    /// at a line ending, so `\n` / `\r` are never "inside" it.
+    pub fun skip_comment(self) -> Result<Unit, TomlError>
+        if self.peek() == "#"
+            while not self.at_end() and self.peek() != "\n" and self.peek() != "\r"
+                let c = self.peek()
+                if is_comment_control(c)
+                    return Err(self.error("control character not allowed in comment"))
+                self.bump()
+        return Ok(())
+
+    /// Skip runs of whitespace, blank lines, and comments. Used
+    /// between top-level statements and inside multi-line arrays.
+    pub fun skip_blank(self) -> Result<Unit, TomlError>
+        while true
+            self.skip_inline_ws()
+            let c = self.peek()
+            if c == "#"
+                self.skip_comment()?
+            elif c == "\n" or c == "\r"
+                self.bump()
+            else
+                return Ok(())
+        return Ok(())
+
+    /// Make a `TomlError` at the cursor's current position.
+    pub fun error(self, message: String) -> TomlError
+        return TomlError { message: message, line: self.line, col: self.col }
+
+// -----------------------------------------------------------------
+// Character classification.
+// -----------------------------------------------------------------
+
+/// True if `set` contains the single character `c`.
+fun in_set(set: String, c: String) -> Bool
+    if c.length() != 1
+        return false
+    return set.contains(c)
+
+pub fun is_digit(c: String) -> Bool
+    return in_set(DEC_DIGITS, c)
+
+pub fun is_hex_digit(c: String) -> Bool
+    return in_set(HEX_DIGITS, c)
+
+pub fun is_bare_key_char(c: String) -> Bool
+    return in_set(BARE_KEY_CHARS, c)
+
+fun is_value_terminator(c: String) -> Bool
+    return (c == "" or c == " " or c == "\t" or c == "\n" or c == "\r"
+        or c == "," or c == "]" or c == "}" or c == "#")
+
+/// True if `c` is a C0 control character (U+0000..U+001F) or DEL
+/// (U+007F), which TOML v1.0.0 forbids inside a comment, with tab
+/// (U+0009) the sole exception. Every such character is a single ASCII
+/// byte, so its lone byte value classifies it identically on both
+/// backends; a multi-byte code point has more than one byte and is
+/// never a control character.
+fun is_comment_control(c: String) -> Bool
+    let bs = c.bytes()
+    if bs.length() != 1
+        return false
+    let b = bs[0]
+    return (b < 32 and b != 9) or b == 127
+
+/// The value 0..15 of a hex digit (assumes `is_hex_digit(c)`).
+fun hex_val(c: String) -> Int
+    return match HEX_DIGITS.to_lower().index_of(c.to_lower())
+        Some(d) -> if d > 15 then d - 6 else d
+        None    -> 0
+
+// -----------------------------------------------------------------
+// Bare keys.
+// -----------------------------------------------------------------
+
+/// Scan a bare key (`[A-Za-z0-9_-]+`). The caller has already
+/// checked the first character is a bare-key char.
+pub fun scan_bare_key(cur: Cursor) -> String
+    var out = ""
+    while is_bare_key_char(cur.peek())
+        out = "${out}${cur.advance()}"
+    return out
+
+// -----------------------------------------------------------------
+// Strings.
+// -----------------------------------------------------------------
+
+/// Dispatch on the quote at the cursor and scan the whole string,
+/// returning its decoded contents. Used both for string values and
+/// for quoted keys.
+pub fun scan_string_raw(cur: Cursor) -> Result<String, TomlError>
+    let q = cur.peek()
+    if q == "\""
+        if cur.peek_at(1) == "\"" and cur.peek_at(2) == "\""
+            return scan_ml_basic(cur)
+        return scan_basic(cur)
+    if cur.peek_at(1) == "'" and cur.peek_at(2) == "'"
+        return scan_ml_literal(cur)
+    return scan_literal(cur)
+
+fun scan_basic(cur: Cursor) -> Result<String, TomlError>
+    cur.bump()
+    var out = ""
+    while true
+        if cur.at_end()
+            return Err(cur.error("unterminated basic string"))
+        let c = cur.peek()
+        if c == "\n" or c == "\r"
+            return Err(cur.error("unterminated basic string"))
+        cur.bump()
+        if c == "\""
+            return Ok(out)
+        if c == "\\"
+            out = "${out}${scan_escape(cur)?}"
+        else
+            out = "${out}${c}"
+    return Ok(out)
+
+fun scan_literal(cur: Cursor) -> Result<String, TomlError>
+    cur.bump()
+    var out = ""
+    while true
+        if cur.at_end()
+            return Err(cur.error("unterminated literal string"))
+        let c = cur.peek()
+        if c == "\n" or c == "\r"
+            return Err(cur.error("unterminated literal string"))
+        cur.bump()
+        if c == "'"
+            return Ok(out)
+        out = "${out}${c}"
+    return Ok(out)
+
+fun scan_ml_basic(cur: Cursor) -> Result<String, TomlError>
+    cur.bump()
+    cur.bump()
+    cur.bump()
+    trim_leading_newline(cur)
+    var out = ""
+    while true
+        if cur.at_end()
+            return Err(cur.error("unterminated multi-line basic string"))
+        let c = cur.peek()
+        if c == "\""
+            let run = count_run(cur, "\"")
+            if run >= 3
+                if run > 5
+                    return Err(cur.error("invalid quote run in multi-line string"))
+                consume_n(cur, run)
+                return Ok(append_copies(out, "\"", run - 3))
+            consume_n(cur, run)
+            out = append_copies(out, "\"", run)
+        elif c == "\\"
+            cur.bump()
+            if line_ending_backslash(cur)
+                trim_whitespace_run(cur)
+            else
+                out = "${out}${scan_escape(cur)?}"
+        else
+            cur.bump()
+            if not (c == "\r" and cur.peek() == "\n")
+                out = "${out}${c}"
+    return Ok(out)
+
+fun scan_ml_literal(cur: Cursor) -> Result<String, TomlError>
+    cur.bump()
+    cur.bump()
+    cur.bump()
+    trim_leading_newline(cur)
+    var out = ""
+    while true
+        if cur.at_end()
+            return Err(cur.error("unterminated multi-line literal string"))
+        let c = cur.peek()
+        if c == "'"
+            let run = count_run(cur, "'")
+            if run >= 3
+                if run > 5
+                    return Err(cur.error("invalid quote run in multi-line string"))
+                consume_n(cur, run)
+                return Ok(append_copies(out, "'", run - 3))
+            consume_n(cur, run)
+            out = append_copies(out, "'", run)
+        else
+            cur.bump()
+            if not (c == "\r" and cur.peek() == "\n")
+                out = "${out}${c}"
+    return Ok(out)
+
+/// A newline immediately after the opening delimiter of a multi-line
+/// string is trimmed.
+fun trim_leading_newline(cur: Cursor)
+    if cur.peek() == "\n"
+        consume_n(cur, 1)
+    elif cur.peek() == "\r" and cur.peek_at(1) == "\n"
+        consume_n(cur, 2)
+
+/// Count how many of character `qs` sit consecutively at the cursor,
+/// without consuming any.
+fun count_run(cur: Cursor, qs: String) -> Int
+    var k = 0
+    while cur.peek_at(k) == qs
+        k = k + 1
+    return k
+
+fun consume_n(cur: Cursor, n: Int)
+    var i = 0
+    while i < n
+        cur.bump()
+        i = i + 1
+
+fun append_copies(base: String, s: String, n: Int) -> String
+    var out = base
+    var i = 0
+    while i < n
+        out = "${out}${s}"
+        i = i + 1
+    return out
+
+/// After an unescaped backslash in a multi-line basic string, decide
+/// whether it is a line-ending backslash (only whitespace then a
+/// newline follows), which trims to the next non-whitespace.
+fun line_ending_backslash(cur: Cursor) -> Bool
+    var k = 0
+    while cur.peek_at(k) == " " or cur.peek_at(k) == "\t"
+        k = k + 1
+    let nx = cur.peek_at(k)
+    return nx == "\n" or nx == "\r"
+
+fun is_ws_char(c: String) -> Bool
+    return c == " " or c == "\t" or c == "\n" or c == "\r"
+
+fun trim_whitespace_run(cur: Cursor)
+    while is_ws_char(cur.peek())
+        cur.bump()
+
+/// Decode one escape sequence. The backslash has already been
+/// consumed; this reads the escape character (and any hex digits).
+fun scan_escape(cur: Cursor) -> Result<String, TomlError>
+    let line = cur.line
+    let col = cur.col
+    if cur.at_end()
+        return Err(cur.error("unterminated escape sequence"))
+    let e = cur.advance()
+    if e == "n"
+        return Ok("\n")
+    if e == "t"
+        return Ok("\t")
+    if e == "r"
+        return Ok("\r")
+    if e == "\""
+        return Ok("\"")
+    if e == "\\"
+        return Ok("\\")
+    if e == "b"
+        return char_from_codepoint(8, line, col)
+    if e == "f"
+        return char_from_codepoint(12, line, col)
+    if e == "u"
+        let cp = read_hex_n(cur, 4)?
+        return char_from_codepoint(cp, line, col)
+    if e == "U"
+        let cp = read_hex_n(cur, 8)?
+        return char_from_codepoint(cp, line, col)
+    return Err(TomlError { message: "invalid escape sequence '\\${e}'", line: line, col: col })
+
+fun read_hex_n(cur: Cursor, n: Int) -> Result<Int, TomlError>
+    var acc = 0
+    var i = 0
+    while i < n
+        let c = cur.peek()
+        if not is_hex_digit(c)
+            return Err(cur.error("expected ${n} hex digits in unicode escape"))
+        cur.bump()
+        acc = acc * 16 + hex_val(c)
+        i = i + 1
+    return Ok(acc)
+
+/// Build the one-character String for Unicode code point `cp`, using
+/// the built-in JSON decoder as a pure `chr`. Rejects surrogates and
+/// out-of-range values, which TOML forbids.
+fun char_from_codepoint(cp: Int, line: Int, col: Int) -> Result<String, TomlError>
+    if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)
+        return Err(TomlError { message: "invalid unicode scalar value", line: line, col: col })
+    let bs = "\\"
+    let q = "\""
+    var esc = ""
+    if cp <= 0xFFFF
+        esc = "${bs}u${hex4(cp)}"
+    else
+        let v = cp - 0x10000
+        let hi = 0xD800 + (v >> 10)
+        let lo = 0xDC00 + (v & 0x3FF)
+        esc = "${bs}u${hex4(hi)}${bs}u${hex4(lo)}"
+    let src = "${q}${esc}${q}"
+    return match parse_json(src)
+        Ok(j) -> match j.as_string()
+            Some(s) -> Ok(s)
+            None    -> Err(TomlError { message: "internal: unicode decode failed", line: line, col: col })
+        Err(_) -> Err(TomlError { message: "internal: unicode decode failed", line: line, col: col })
+
+/// Four lowercase hex digits for a value in 0..0xFFFF.
+fun hex4(n: Int) -> String
+    let d0 = (n >> 12) & 0xF
+    let d1 = (n >> 8) & 0xF
+    let d2 = (n >> 4) & 0xF
+    let d3 = n & 0xF
+    return "${nibble(d0)}${nibble(d1)}${nibble(d2)}${nibble(d3)}"
+
+fun nibble(x: Int) -> String
+    return match "0123456789abcdef".char_at(x)
+        Some(c) -> c
+        None    -> "0"
+
+// -----------------------------------------------------------------
+// Atoms: booleans, datetimes, and numbers.
+// -----------------------------------------------------------------
+
+/// Scan a booleans / datetime / number token at the cursor and
+/// classify it. The value is delimited by whitespace, `,`, `]`, `}`,
+/// `#`, or a newline, with one exception: an offset/local date-time
+/// written with a space between the date and the time (`1979-05-27
+/// 07:32:00`) is joined back into a single token.
+pub fun scan_atom(cur: Cursor) -> Result<TomlValue, TomlError>
+    let line = cur.line
+    let col = cur.col
+    var token = scan_bareword(cur)
+    if token.is_empty()
+        return Err(TomlError { message: "expected a value", line: line, col: col })
+    if is_date_shape(token) and cur.peek() == " " and is_digit(cur.peek_at(1))
+        cur.bump()
+        let rest = scan_bareword(cur)
+        token = "${token} ${rest}"
+    if token == "true"
+        return Ok(TBool(true))
+    if token == "false"
+        return Ok(TBool(false))
+    if is_datetime_token(token)
+        return Ok(TDatetime(token))
+    return parse_number(token, line, col)
+
+fun scan_bareword(cur: Cursor) -> String
+    var out = ""
+    while not cur.at_end() and not is_value_terminator(cur.peek())
+        out = "${out}${cur.advance()}"
+    return out
+
+fun char_of(s: String, i: Int) -> String
+    return match s.char_at(i)
+        Some(c) -> c
+        None    -> ""
+
+/// A `YYYY-MM-DD...` shape (a `-` at index 4), enough to decide
+/// whether a following space belongs to a date-time token.
+fun is_date_shape(token: String) -> Bool
+    return token.length() >= 8 and char_of(token, 4) == "-"
+
+/// Recognise a bare datetime token: a date/date-time (`-` at index
+/// 4) or a local time (`:` at index 2). This is a shape test only;
+/// the token is surfaced raw, never validated as a real date.
+fun is_datetime_token(token: String) -> Bool
+    let n = token.length()
+    if n >= 8 and char_of(token, 4) == "-"
+        return true
+    if n >= 5 and char_of(token, 2) == ":"
+        return true
+    return false
+
+// -----------------------------------------------------------------
+// Numbers.
+// -----------------------------------------------------------------
+
+fun parse_number(token: String, line: Int, col: Int) -> Result<TomlValue, TomlError>
+    if token == "inf" or token == "+inf"
+        return Ok(TFloat(pos_inf()))
+    if token == "-inf"
+        return Ok(TFloat(neg_inf()))
+    if token == "nan" or token == "+nan" or token == "-nan"
+        return Ok(TFloat(nan_val()))
+    if token.starts_with("0x")
+        let digits = strip_underscores(token.substring(2, token.length()), HEX_DIGITS, line, col)?
+        return Ok(TInt(parse_radix(digits, 16, line, col)?))
+    if token.starts_with("0o")
+        let digits = strip_underscores(token.substring(2, token.length()), OCT_DIGITS, line, col)?
+        return Ok(TInt(parse_radix(digits, 8, line, col)?))
+    if token.starts_with("0b")
+        let digits = strip_underscores(token.substring(2, token.length()), BIN_DIGITS, line, col)?
+        return Ok(TInt(parse_radix(digits, 2, line, col)?))
+    var sign = ""
+    var rest = token
+    if token.starts_with("+")
+        rest = token.substring(1, token.length())
+    elif token.starts_with("-")
+        sign = "-"
+        rest = token.substring(1, token.length())
+    if rest.contains(".") or rest.contains("e") or rest.contains("E")
+        return parse_float_token(sign, rest, line, col)
+    return parse_int_token(sign, rest, line, col)
+
+fun parse_int_token(sign: String, rest: String, line: Int, col: Int) -> Result<TomlValue, TomlError>
+    let digits = strip_underscores(rest, DEC_DIGITS, line, col)?
+    if digits.length() > 1 and digits.substring(0, 1) == "0"
+        return Err(TomlError { message: "leading zeros are not allowed in integers", line: line, col: col })
+    return match parse_int("${sign}${digits}")
+        Some(n) -> Ok(TInt(n))
+        None    -> Err(TomlError { message: "integer literal out of 64-bit range", line: line, col: col })
+
+fun parse_float_token(sign: String, rest: String, line: Int, col: Int) -> Result<TomlValue, TomlError>
+    var mant = rest
+    var expo = ""
+    var has_exp = false
+    let epos = find_exp(rest)
+    if epos >= 0
+        mant = rest.substring(0, epos)
+        expo = rest.substring(epos + 1, rest.length())
+        has_exp = true
+    var int_part = mant
+    var frac_part = ""
+    var has_dot = false
+    match mant.index_of(".")
+        Some(dp) ->
+            int_part = mant.substring(0, dp)
+            frac_part = mant.substring(dp + 1, mant.length())
+            has_dot = true
+        None -> has_dot = false
+    let clean_int = strip_underscores(int_part, DEC_DIGITS, line, col)?
+    if clean_int.length() > 1 and clean_int.substring(0, 1) == "0"
+        return Err(TomlError { message: "leading zeros are not allowed in floats", line: line, col: col })
+    var clean = clean_int
+    if has_dot
+        let clean_frac = strip_underscores(frac_part, DEC_DIGITS, line, col)?
+        clean = "${clean}.${clean_frac}"
+    if has_exp
+        var esign = ""
+        var edigits = expo
+        if expo.starts_with("+")
+            edigits = expo.substring(1, expo.length())
+        elif expo.starts_with("-")
+            esign = "-"
+            edigits = expo.substring(1, expo.length())
+        let clean_e = strip_underscores(edigits, DEC_DIGITS, line, col)?
+        clean = "${clean}e${esign}${clean_e}"
+    return match parse_float("${sign}${clean}")
+        Some(x) -> Ok(TFloat(x))
+        None    -> Err(TomlError { message: "invalid float literal", line: line, col: col })
+
+/// Index of the exponent marker (`e` / `E`), or -1. The marker is
+/// only meaningful after at least one mantissa character, so index 0
+/// is never treated as an exponent.
+fun find_exp(s: String) -> Int
+    let cs = to_chars(s)
+    var i = 1
+    while i < cs.length()
+        if cs[i] == "e" or cs[i] == "E"
+            return i
+        i = i + 1
+    return -1
+
+/// Validate underscore placement (each `_` between two digits of
+/// `alphabet`) and return the digits with underscores removed, or an
+/// error. Also rejects any character outside `alphabet`.
+fun strip_underscores(s: String, alphabet: String, line: Int, col: Int) -> Result<String, TomlError>
+    let cs = to_chars(s)
+    let n = cs.length()
+    if n == 0
+        return Err(TomlError { message: "empty numeric literal", line: line, col: col })
+    var out = ""
+    var i = 0
+    while i < n
+        let c = cs[i]
+        if c == "_"
+            if i == 0 or i == n - 1
+                return Err(TomlError { message: "underscore must be surrounded by digits", line: line, col: col })
+            if not in_set(alphabet, cs[i - 1]) or not in_set(alphabet, cs[i + 1])
+                return Err(TomlError { message: "underscore must be surrounded by digits", line: line, col: col })
+        elif in_set(alphabet, c)
+            out = "${out}${c}"
+        else
+            return Err(TomlError { message: "invalid digit '${c}' in numeric literal", line: line, col: col })
+        i = i + 1
+    if out.is_empty()
+        return Err(TomlError { message: "numeric literal has no digits", line: line, col: col })
+    return Ok(out)
+
+/// Convert `digits` in the given base to an `Int`, detecting i64
+/// overflow BEFORE it can trap so an over-range literal returns a
+/// clean error identically on both backends.
+fun parse_radix(digits: String, base: Int, line: Int, col: Int) -> Result<Int, TomlError>
+    var acc = 0
+    for c in to_chars(digits)
+        let d = hex_val(c)
+        if d >= base
+            return Err(TomlError { message: "invalid digit for numeric base", line: line, col: col })
+        if acc > (MAX_I64 - d) / base
+            return Err(TomlError { message: "integer literal out of 64-bit range", line: line, col: col })
+        acc = acc * base + d
+    return Ok(acc)
+
+// IEEE 754 special values, built without any `chr`/parse dependency.
+// Float arithmetic overflow yields inf (never traps), and inf - inf
+// yields nan, identically on the Python and Wasm backends.
+fun pos_inf() -> Float
+    let big = 1.0e308
+    return big * 10.0
+
+fun neg_inf() -> Float
+    return -pos_inf()
+
+fun nan_val() -> Float
+    let inf = pos_inf()
+    return inf - inf

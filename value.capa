@@ -1,0 +1,110 @@
+// capa_toml.value
+//
+// The TOML value model and the ergonomic accessors over it.
+//
+// `TomlValue` is a recursive sum type: a document parses to a
+// top-level `Table`, whose values are again `TomlValue`s. The
+// accessors below fail cleanly (they return `Option`, never panic)
+// so a caller can walk an untrusted document without a single
+// `unwrap` of their own.
+//
+// DATETIMES are deliberately NOT semantically parsed. A TOML
+// offset/local date-time, date, or time is surfaced as the
+// `Datetime` variant carrying its RAW source token as a `String`
+// (for example `"1979-05-27T07:32:00Z"`). This keeps the parser a
+// pure function with no dependency on a calendar library. See the
+// README for the full scope boundary.
+
+// The variant names carry a `T` prefix (`TInt`, `TBool`, ...) for
+// the same reason the built-in JSON model uses a `J` prefix: a bare
+// `Int` / `Float` / `Bool` variant would collide with the primitive
+// type names of the same spelling. The accessors below give the API
+// its ergonomic, unprefixed surface (`as_int`, `as_bool`, ...).
+pub type TomlValue =
+    TTable(Map<String, TomlValue>)
+    TArray(List<TomlValue>)
+    TStr(String)
+    TInt(Int)
+    TFloat(Float)
+    TBool(Bool)
+    TDatetime(String)
+
+/// A parse failure. `message` describes what went wrong; `line` and
+/// `col` are the 1-based source position where it was detected.
+pub type TomlError {
+    message: String,
+    line: Int,
+    col: Int
+}
+
+/// Render an error as `line:col: message`, the conventional shape.
+pub fun error_string(e: TomlError) -> String
+    return "${e.line}:${e.col}: ${e.message}"
+
+impl TomlValue
+    /// The underlying map if this is a table, else `None`.
+    pub fun as_table(self) -> Option<Map<String, TomlValue>>
+        return match self
+            TTable(m) -> Some(m)
+            _         -> None
+
+    /// The underlying list if this is an array, else `None`.
+    pub fun as_array(self) -> Option<List<TomlValue>>
+        return match self
+            TArray(xs) -> Some(xs)
+            _          -> None
+
+    /// The string if this is a string value, else `None`.
+    pub fun as_str(self) -> Option<String>
+        return match self
+            TStr(s) -> Some(s)
+            _       -> None
+
+    /// The integer if this is an integer value, else `None`.
+    pub fun as_int(self) -> Option<Int>
+        return match self
+            TInt(n) -> Some(n)
+            _       -> None
+
+    /// The float if this is a float value, else `None`.
+    pub fun as_float(self) -> Option<Float>
+        return match self
+            TFloat(x) -> Some(x)
+            _         -> None
+
+    /// The boolean if this is a boolean value, else `None`.
+    pub fun as_bool(self) -> Option<Bool>
+        return match self
+            TBool(b) -> Some(b)
+            _        -> None
+
+    /// The raw datetime token if this is a datetime, else `None`.
+    /// The token is returned verbatim; it is never validated as a
+    /// real date or time.
+    pub fun as_datetime(self) -> Option<String>
+        return match self
+            TDatetime(s) -> Some(s)
+            _            -> None
+
+    /// Look up a single key in this value, when it is a table.
+    /// `None` if the value is not a table or the key is absent.
+    pub fun get(self, key: String) -> Option<TomlValue>
+        return match self
+            TTable(m) -> m.get(key)
+            _         -> None
+
+    /// Follow a dotted path (`"servers.alpha.ip"`) from this value,
+    /// descending through tables one bare segment at a time. `None`
+    /// if any segment is missing or not a table.
+    ///
+    /// This helper splits on `.` and therefore cannot address a key
+    /// that itself contains a literal dot; use `get` step by step for
+    /// those. It is the ergonomic path for the common case of
+    /// bare-key tables.
+    pub fun get_path(self, path: String) -> Option<TomlValue>
+        var cur: TomlValue = self
+        for seg in path.split(".")
+            match cur.get(seg)
+                Some(next) -> cur = next
+                None       -> return None
+        return Some(cur)

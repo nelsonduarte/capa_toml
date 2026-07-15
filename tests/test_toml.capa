@@ -1,0 +1,239 @@
+// tests/test_toml.capa
+//
+// The parser suite. Every expected value is what Python's `tomllib`
+// produces for the identical document (see tools/toml_oracle.py),
+// asserted field by field: the realistic capa.toml-style fixture, a
+// rejection suite for the semantic and lexical errors, and the
+// datetime raw-string behavior.
+
+import capa_test.testing
+import capa_toml.toml
+import capa_toml.value
+import support
+
+fun main(stdio: Stdio)
+    let t = tester()
+    test_fixture(t, stdio)
+    test_datetimes(t, stdio)
+    test_rejections(t, stdio)
+    test_edges(t, stdio)
+    t.finish(stdio)
+
+// -----------------------------------------------------------------
+// The realistic fixture, field by field against tomllib.
+// -----------------------------------------------------------------
+
+fun test_fixture(t: Tester, stdio: Stdio)
+    let root = parse_ok(demo_document())
+
+    // Scalars at the top level.
+    t.eq_str(stdio, "title", str_at(root, "title"), "capa_toml demo")
+    t.eq_bool(stdio, "enabled", bool_at(root, "enabled"), true)
+    t.eq_int(stdio, "threshold", int_at(root, "threshold"), -12)
+
+    // Integers: decimal with `_`, hex, octal, binary.
+    t.eq_int(stdio, "big", int_at(root, "big"), 1000000)
+    t.eq_int(stdio, "hexmask", int_at(root, "hexmask"), 3735928559)
+    t.eq_int(stdio, "octperm", int_at(root, "octperm"), 493)
+    t.eq_int(stdio, "binflags", int_at(root, "binflags"), 10)
+
+    // Floats: fraction, exponent, signed zero.
+    t.check(stdio, "ratio", float_at(root, "ratio") == 0.75)
+    t.check(stdio, "temperature", float_at(root, "temperature") == 6.626e-34)
+    t.check(stdio, "neg_is_zero", float_at(root, "neg") == 0.0)
+
+    // Strings: literal (backslashes preserved), basic with `\U`/`\u`
+    // escapes, multi-line basic with the line-ending backslash trim.
+    t.eq_str(stdio, "literal", str_at(root, "literal"), "C:\\Users\\nelso")
+    t.eq_int(stdio, "literal_bytes", byte_len(str_at(root, "literal")), 14)
+    t.eq_int(stdio, "emoji_bytes", byte_len(str_at(root, "emoji")), 13)
+    t.eq_int(stdio, "emoji_len", str_at(root, "emoji").length(), 9)
+    t.eq_str(stdio, "multiline", str_at(root, "multiline"), "first\nsecondjoined")
+
+    // Arrays: mixed types with a nested array, and a homogeneous one.
+    let mixed = array_at(root, "mixed")
+    t.eq_int(stdio, "mixed_len", mixed.length(), 4)
+    t.eq_int(stdio, "mixed_0", elem_int(mixed, 0), 1)
+    t.eq_str(stdio, "mixed_1", elem_str(mixed, 1), "two")
+    t.eq_bool(stdio, "mixed_2", elem_bool(mixed, 2), true)
+    let nested = nested_array(elem(mixed, 3))
+    t.eq_int(stdio, "mixed_3_len", nested.length(), 2)
+    t.eq_int(stdio, "mixed_3_0", elem_int(nested, 0), 3)
+    t.eq_int(stdio, "mixed_3_1", elem_int(nested, 1), 4)
+
+    let ports = array_at(root, "ports")
+    t.eq_int(stdio, "ports_len", ports.length(), 3)
+    t.eq_int(stdio, "ports_0", elem_int(ports, 0), 8000)
+    t.eq_int(stdio, "ports_2", elem_int(ports, 2), 8002)
+
+    // Tables and dotted keys.
+    t.eq_str(stdio, "owner_name", str_at(root, "owner.name"), "Nelson")
+    t.eq_int(stdio, "owner_member_since", int_at(root, "owner.member.since"), 2026)
+
+    // Nested tables via `[servers.alpha]` / `[servers.beta]`.
+    t.eq_str(stdio, "alpha_ip", str_at(root, "servers.alpha.ip"), "10.0.0.1")
+    let roles = array_at(root, "servers.alpha.roles")
+    t.eq_int(stdio, "roles_len", roles.length(), 2)
+    t.eq_str(stdio, "roles_0", elem_str(roles, 0), "web")
+    t.eq_str(stdio, "roles_1", elem_str(roles, 1), "db")
+    t.eq_str(stdio, "beta_ip", str_at(root, "servers.beta.ip"), "10.0.0.2")
+
+    // Inline table, including a dotted key inside it.
+    t.eq_str(stdio, "conn_host", str_at(root, "database.conn.host"), "localhost")
+    t.eq_int(stdio, "conn_port", int_at(root, "database.conn.port"), 5432)
+    t.eq_bool(stdio, "conn_opts_ssl", bool_at(root, "database.conn.opts.ssl"), true)
+
+    // Array of tables.
+    let products = array_at(root, "products")
+    t.eq_int(stdio, "products_len", products.length(), 2)
+    let p0 = elem(products, 0)
+    t.eq_str(stdio, "p0_name", str_of(p0, "name"), "Hammer")
+    t.eq_int(stdio, "p0_sku", int_of(p0, "sku"), 738594937)
+    let p1 = elem(products, 1)
+    t.eq_str(stdio, "p1_name", str_of(p1, "name"), "Nail")
+    t.eq_int(stdio, "p1_sku", int_of(p1, "sku"), 284758393)
+    t.eq_str(stdio, "p1_color", str_of(p1, "color"), "gray")
+
+// -----------------------------------------------------------------
+// Datetimes: surfaced as their RAW token, never a typed date.
+// -----------------------------------------------------------------
+
+fun test_datetimes(t: Tester, stdio: Stdio)
+    let root = parse_ok(demo_document())
+    t.eq_str(stdio, "dt_offset", datetime_at(root, "when"), "1979-05-27T07:32:00Z")
+    t.eq_str(stdio, "dt_local", datetime_at(root, "localdt"), "1979-05-27 07:32:00")
+    t.eq_str(stdio, "dt_date", datetime_at(root, "localdate"), "1979-05-27")
+    t.eq_str(stdio, "dt_time", datetime_at(root, "localtime"), "07:32:00")
+
+    // A datetime is NOT a string: as_str is None (the accessors are
+    // disjoint), so a caller cannot mistake one for the other.
+    t.eq_str(stdio, "dt_not_str", str_at(root, "when"), "<not-a-string>")
+
+    // Fractional seconds and offset survive verbatim inside the token.
+    let root2 = parse_ok("t = 1979-05-27T00:32:00.999999-07:00")
+    t.eq_str(stdio, "dt_frac_offset", datetime_at(root2, "t"), "1979-05-27T00:32:00.999999-07:00")
+
+// -----------------------------------------------------------------
+// Rejections: the semantic and lexical errors tomllib also rejects.
+// -----------------------------------------------------------------
+
+fun test_rejections(t: Tester, stdio: Stdio)
+    // A key defined twice.
+    t.check(stdio, "reject_dup_key", rejects("a = 1\na = 2"))
+    // A table header defined twice.
+    t.check(stdio, "reject_table_twice", rejects("[a]\n[a]"))
+    // Dotted key colliding with an existing scalar.
+    t.check(stdio, "reject_dup_dotted", rejects("a = 1\na.b = 2"))
+    // A bad escape sequence.
+    t.check(stdio, "reject_bad_escape", rejects("a = \"x\\q\""))
+    // An unterminated basic string.
+    t.check(stdio, "reject_unterminated", rejects("a = \"oops"))
+    // An unterminated literal string.
+    t.check(stdio, "reject_unterminated_lit", rejects("a = 'oops"))
+    // Mixing a table and an array-of-tables on the same name.
+    t.check(stdio, "reject_table_then_aot", rejects("[a]\nb = 1\n[[a]]\nx = 1"))
+    t.check(stdio, "reject_aot_then_table", rejects("[[a]]\nx = 1\n[a]\ny = 2"))
+    // Out-of-i64 integer literals: rejected fail-closed, NOT parsed
+    // to a trapping value (identical on Python and Wasm).
+    t.check(stdio, "reject_big_dec", rejects("a = 9223372036854775808"))
+    t.check(stdio, "reject_big_hex", rejects("a = 0xffffffffffffffff"))
+    // The i64 maximum itself parses cleanly.
+    t.eq_int(stdio, "accept_i64_max",
+        int_at(parse_ok("a = 9223372036854775807"), "a"), 9223372036854775807)
+    // Leading zeros are not allowed.
+    t.check(stdio, "reject_leading_zero", rejects("a = 007"))
+    // A duplicate key inside an inline table.
+    t.check(stdio, "reject_dup_inline", rejects("a = { x = 1, x = 2 }"))
+    // A trailing comma in an inline table (forbidden in TOML v1.0.0).
+    t.check(stdio, "reject_inline_trailing_comma", rejects("a = { x = 1, }"))
+    // A newline inside an inline table (forbidden in TOML v1.0.0).
+    t.check(stdio, "reject_inline_newline", rejects("a = { x = 1,\ny = 2 }"))
+
+    // Control characters other than tab are forbidden inside a comment
+    // (TOML v1.0.0), so tomllib rejects the whole document. A bell
+    // (U+0007) in a trailing comment and a U+0001 in a whole-line
+    // comment are both rejected fail-closed.
+    t.check(stdio, "reject_comment_bell", rejects("a = 1 # bell\u{7}here"))
+    t.check(stdio, "reject_comment_ctrl", rejects("# \u{1}\na = 1"))
+    // The rejection carries a legible message naming the cause.
+    t.contains(stdio, "reject_comment_ctrl_msg",
+        reject_message("a = 1 # \u{7}"), "control character")
+
+    // The error carries a human-readable message and a position.
+    let msg = reject_message("a = 1\na = 2")
+    t.contains(stdio, "reject_message_text", msg, "duplicate key")
+
+// -----------------------------------------------------------------
+// A few lexical edges that are easy to get wrong.
+// -----------------------------------------------------------------
+
+fun test_edges(t: Tester, stdio: Stdio)
+    // Multi-line literal string: no escapes, newline-after-open
+    // trimmed, backslashes preserved.
+    let mll = parse_ok(join_lines(["s = '''", "a\\b", "c'''"]))
+    t.eq_str(stdio, "multiline_literal", str_at(mll, "s"), "a\\b\nc")
+
+    // Quoted keys (basic and literal).
+    let qk = parse_ok(join_lines(["\"a.b\" = 1", "'c d' = 2"]))
+    t.eq_int(stdio, "quoted_key_dotted", int_at(qk, "a.b"), -999999)
+    t.eq_int(stdio, "quoted_key_direct", quoted_int(qk, "a.b"), 1)
+    t.eq_int(stdio, "quoted_key_space", quoted_int(qk, "c d"), 2)
+
+    // inf / nan floats.
+    let sp = parse_ok(join_lines(["a = inf", "b = -inf", "c = nan"]))
+    t.check(stdio, "float_inf", float_at(sp, "a") > 1.0e308)
+    t.check(stdio, "float_neg_inf", float_at(sp, "b") < -1.0e308)
+    let nanv = float_at(sp, "c")
+    t.check(stdio, "float_nan", nanv != nanv)
+
+    // Comments and blank lines are ignored.
+    let cm = parse_ok(join_lines(["# a comment", "", "a = 1 # trailing", "", "b = 2"]))
+    t.eq_int(stdio, "comment_a", int_at(cm, "a"), 1)
+    t.eq_int(stdio, "comment_b", int_at(cm, "b"), 2)
+
+    // A TAB is the one control character allowed inside a comment, and
+    // an ordinary comment with unicode text is unaffected: both parse.
+    let tabc = parse_ok("a = 1 #\ttab is allowed")
+    t.eq_int(stdio, "comment_tab_ok", int_at(tabc, "a"), 1)
+    let uc = parse_ok(join_lines(["# caf\u{e9} \u{1F600} comment", "b = 2"]))
+    t.eq_int(stdio, "comment_unicode_ok", int_at(uc, "b"), 2)
+
+    // An empty document is a valid empty table.
+    t.check(stdio, "empty_doc", parse("").is_ok())
+
+// -----------------------------------------------------------------
+// Small local helpers.
+// -----------------------------------------------------------------
+
+fun byte_len(s: String) -> Int
+    return s.bytes().length()
+
+fun str_of(v: TomlValue, key: String) -> String
+    return match v.get(key)
+        Some(inner) -> match inner.as_str()
+            Some(s) -> s
+            None    -> "<not-a-string>"
+        None -> "<missing>"
+
+fun int_of(v: TomlValue, key: String) -> Int
+    return match v.get(key)
+        Some(inner) -> match inner.as_int()
+            Some(n) -> n
+            None    -> -999999
+        None -> -999999
+
+fun nested_array(v: TomlValue) -> List<TomlValue>
+    return match v.as_array()
+        Some(xs) -> xs
+        None     -> empty_list()
+
+fun empty_list() -> List<TomlValue>
+    let xs: List<TomlValue> = []
+    return xs
+
+fun quoted_int(root: TomlValue, key: String) -> Int
+    return match root.get(key)
+        Some(v) -> match v.as_int()
+            Some(n) -> n
+            None    -> -999999
+        None -> -999999

@@ -1,0 +1,192 @@
+// tests/support.capa
+//
+// Shared fixtures and extraction helpers for the suites. The
+// realistic document below is byte-identical (line for line, after
+// joining with `\n`) to the `FIXTURE` string in tools/toml_oracle.py,
+// so the expected values the suites assert are exactly what Python's
+// `tomllib` produces for the same input.
+
+import capa_toml.value
+import capa_toml.toml
+
+/// Join lines with `\n` (Capa string literals are single-line, so a
+/// multi-line document is built from a list of physical lines).
+pub fun join_lines(xs: List<String>) -> String
+    var out = ""
+    var first = true
+    for x in xs
+        if first
+            out = x
+            first = false
+        else
+            out = "${out}\n${x}"
+    return out
+
+/// A realistic capa.toml-style document exercising every construct
+/// in scope: tables, dotted keys, arrays (mixed + nested), inline
+/// tables (with a dotted key), array-of-tables, all four string
+/// forms, integers (decimal / hex / octal / binary, with `_`
+/// separators), floats (fraction / exponent / signed zero),
+/// booleans, and every datetime shape.
+pub fun demo_document() -> String
+    return join_lines([
+        "# a realistic capa.toml-style document",
+        "title = \"capa_toml demo\"",
+        "enabled = true",
+        "ratio = 0.75",
+        "threshold = -12",
+        "big = 1_000_000",
+        "hexmask = 0xdead_beef",
+        "octperm = 0o755",
+        "binflags = 0b1010",
+        "temperature = 6.626e-34",
+        "neg = -0.0",
+        "literal = 'C:\\Users\\nelso'",
+        "emoji = \"party \\U0001F389 \\u00e9\"",
+        "multiline = \"\"\"",
+        "first",
+        "second\\",
+        "  joined\"\"\"",
+        "when = 1979-05-27T07:32:00Z",
+        "localdt = 1979-05-27 07:32:00",
+        "localdate = 1979-05-27",
+        "localtime = 07:32:00",
+        "mixed = [1, \"two\", true, [3, 4]]",
+        "ports = [8000, 8001, 8002]",
+        "",
+        "[owner]",
+        "name = \"Nelson\"",
+        "member.since = 2026",
+        "",
+        "[servers.alpha]",
+        "ip = \"10.0.0.1\"",
+        "roles = [\"web\", \"db\"]",
+        "",
+        "[servers.beta]",
+        "ip = \"10.0.0.2\"",
+        "",
+        "[database]",
+        "conn = { host = \"localhost\", port = 5432, opts.ssl = true }",
+        "",
+        "[[products]]",
+        "name = \"Hammer\"",
+        "sku = 738594937",
+        "",
+        "[[products]]",
+        "name = \"Nail\"",
+        "sku = 284758393",
+        "color = \"gray\""
+    ])
+
+/// Parse and unwrap, panicking on error (a test-only convenience: a
+/// suite that reaches a parse it expects to succeed should just fail
+/// loudly if it does not).
+pub fun parse_ok(src: String) -> TomlValue
+    return match parse(src)
+        Ok(v) -> v
+        Err(e) -> panic_parse(e)
+
+fun panic_parse(e: TomlError) -> TomlValue
+    panic("unexpected parse error: ${error_string(e)}")
+    return TStr("")
+
+// -----------------------------------------------------------------
+// Typed extraction helpers. Each returns a sentinel on a missing or
+// wrong-typed value so an assertion failure is legible rather than a
+// panic.
+// -----------------------------------------------------------------
+
+/// String at a bare dotted path.
+pub fun str_at(root: TomlValue, path: String) -> String
+    return match root.get_path(path)
+        Some(v) -> match v.as_str()
+            Some(s) -> s
+            None    -> "<not-a-string>"
+        None -> "<missing>"
+
+/// Integer at a bare dotted path (sentinel -999999 if absent).
+pub fun int_at(root: TomlValue, path: String) -> Int
+    return match root.get_path(path)
+        Some(v) -> match v.as_int()
+            Some(n) -> n
+            None    -> -999999
+        None -> -999999
+
+/// Boolean at a bare dotted path (sentinel false if absent).
+pub fun bool_at(root: TomlValue, path: String) -> Bool
+    return match root.get_path(path)
+        Some(v) -> match v.as_bool()
+            Some(b) -> b
+            None    -> false
+        None -> false
+
+/// Float at a bare dotted path (sentinel -999.0 if absent).
+pub fun float_at(root: TomlValue, path: String) -> Float
+    return match root.get_path(path)
+        Some(v) -> match v.as_float()
+            Some(x) -> x
+            None    -> -999.0
+        None -> -999.0
+
+/// Raw datetime token at a bare dotted path.
+pub fun datetime_at(root: TomlValue, path: String) -> String
+    return match root.get_path(path)
+        Some(v) -> match v.as_datetime()
+            Some(s) -> s
+            None    -> "<not-a-datetime>"
+        None -> "<missing>"
+
+/// The array at a bare dotted path (empty list if absent).
+pub fun array_at(root: TomlValue, path: String) -> List<TomlValue>
+    return match root.get_path(path)
+        Some(v) -> match v.as_array()
+            Some(xs) -> xs
+            None     -> empty_values()
+        None -> empty_values()
+
+fun empty_values() -> List<TomlValue>
+    let xs: List<TomlValue> = []
+    return xs
+
+/// The string of the i-th element of an array value.
+pub fun elem_str(xs: List<TomlValue>, i: Int) -> String
+    return match xs.get(i)
+        Some(v) -> match v.as_str()
+            Some(s) -> s
+            None    -> "<not-a-string>"
+        None -> "<missing>"
+
+/// The integer of the i-th element of an array value.
+pub fun elem_int(xs: List<TomlValue>, i: Int) -> Int
+    return match xs.get(i)
+        Some(v) -> match v.as_int()
+            Some(n) -> n
+            None    -> -999999
+        None -> -999999
+
+/// The boolean of the i-th element of an array value.
+pub fun elem_bool(xs: List<TomlValue>, i: Int) -> Bool
+    return match xs.get(i)
+        Some(v) -> match v.as_bool()
+            Some(b) -> b
+            None    -> false
+        None -> false
+
+/// The i-th element itself (for nested structures).
+pub fun elem(xs: List<TomlValue>, i: Int) -> TomlValue
+    return match xs.get(i)
+        Some(v) -> v
+        None    -> TStr("<missing>")
+
+/// Whether parsing the source fails (used by the rejection suite).
+pub fun rejects(src: String) -> Bool
+    return match parse(src)
+        Ok(_)  -> false
+        Err(_) -> true
+
+/// The error message of a parse that is expected to fail (empty if it
+/// unexpectedly succeeds).
+pub fun reject_message(src: String) -> String
+    return match parse(src)
+        Ok(_)  -> ""
+        Err(e) -> e.message
