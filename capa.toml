@@ -14,8 +14,121 @@
 
 [package]
 name = "capa_toml"
-version = "0.1.0"
-capa = ">=1.1.0"
+
+# NOTHING DEPENDS ON THIS PACKAGE AND THIS PACKAGE DEPENDS ON NOTHING
+# AT RUNTIME. Both halves were checked rather than assumed, because
+# adoptions in this fleet normally have to reason about a consumer
+# lockfile and about a vendored tree, and here there is neither:
+#
+#   * NO CONSUMERS. The registry index carries 18 packages and none
+#     names capa_toml in a dependency; no capa.toml or capa.lock in the
+#     42 repositories on this machine declares it; and outside its own
+#     registry entry and the generated website package table, nothing
+#     mentions it. So the version bump and the floor below disturb
+#     nothing downstream, and there is no consumer pin to reason about.
+#   * NO RUNTIME DEPENDENCIES. `[dev-dependencies.capa_test]` below is
+#     the only edge in the graph, and it is resolved only when this
+#     repository is the install root. There is therefore no vendored
+#     tree whose authority could widen the ceiling below, and the
+#     dependency-floor and transitive-capability questions that the
+#     siblings had to answer do not arise here at all.
+version = "0.2.0"
+
+# THE FLOOR, established here by running released binaries against a
+# tarball of THIS tree extracted into a directory with no siblings,
+# rather than by inheriting a sibling's argument. It declared
+# `>=1.1.0`, which was not merely untested but FALSE.
+#
+#   1.16.0, 1.17.0  `capa --check` exits 1 on THREE of the four
+#                   modules. scan.capa and toml.capa fail on "cannot
+#                   resolve 'import capa_toml.value'" and example.capa
+#                   on "cannot resolve 'import capa_toml.toml'", each
+#                   having tried `<root>/capa_toml/<mod>.capa` and
+#                   `<root>/vendor/capa_toml/<mod>.capa` under the
+#                   extracted `capa_toml-v0.2.0/`. PR #85 (capa 1.18.0)
+#                   made `[package].name` map to the project root;
+#                   below it, a package that imports itself by name
+#                   inside its own extracted tarball resolves to
+#                   nothing. This is the LIBRARY failing, not merely
+#                   its example: `parse` lives in toml.capa.
+#   1.18.0          All four `capa --check` calls pass, and `capa test`
+#                   then reports "1 test(s): 0 passed, 1 failed" with
+#                   "unrecognized arguments: -m". Under PyInstaller the
+#                   runner spawned `sys.executable -m capa`, and a
+#                   frozen binary is not a Python interpreter. 1.18.1
+#                   is the first release whose binary can run the suite
+#                   at all, and it reports "1 test(s): 1 passed".
+#
+# So >=1.18.1, the oldest compiler that completes the flow the README
+# documents. Narrowing the toolchain is a real change, hence 0.1.0 ->
+# 0.2.0.
+#
+# WHAT CARRIES IT, PRECISELY. value.capa does NOT. It is the one module
+# here that imports nothing, and `capa --check value.capa` reports
+# "ok (4 items, 61 expressions typed, 44 bindings)" identically on
+# 1.16.0 and on 1.18.1. Reading the library head alone would have found
+# the floor; reading value.capa alone would have concluded 1.16.0 was
+# fine. The floor is carried by every module that self-imports, which
+# is the other three.
+capa = ">=1.18.1"
+
+# THE CEILING. `max` bounds every capability reachable from a checked
+# entry point, and it is what a consumer of this library would inherit
+# as a machine-checked bound rather than as a paragraph of README.
+#
+# Stdio and nothing else. The parser is pure; the single Stdio is
+# example.capa's own printing. Measured on the released 1.18.1 against
+# a tarball of this tree, by reading output rather than exit codes:
+#
+#   * A `pub fun load_config_file(fs: Fs, path: String) ->
+#     Option<String>` added to value.capa is ACCEPTED by `capa --check`:
+#     "ok (5 items, 68 expressions typed, 49 bindings)" against
+#     "4 items, 61 expressions typed, 44 bindings" without it. It would
+#     ship. `capa --check-capabilities` refuses it by name: "package
+#     'capa_toml' declares max=['Stdio'] but its own code introduces
+#     'Fs'". The same plant is accepted by `capa --check` in each of the
+#     other three modules too (53 -> 54 items in scan.capa, 73 -> 74 in
+#     toml.capa, 83 -> 84 in example.capa), so the ceiling is the only
+#     step that refuses any of them.
+#
+#   * THE IMPORT CLOSURE WAS MEASURED, one module at a time, rather than
+#     read off the `import` lines. Planting that function in each module
+#     in turn and running the ceiling check from all four entries:
+#
+#       planted in     refused from                  accepted from
+#       value.capa     value, scan, toml, example    -
+#       scan.capa      scan, toml, example           value
+#       toml.capa      toml, example                 value, scan
+#       example.capa   example                       value, scan, toml
+#
+#     That is a strict chain, value < scan < toml < example, with no
+#     module unreachable from an entry: example.capa's closure is all
+#     four files. It is the opposite shape to capa_hash, where
+#     verify.capa imports nothing and exited 0 over a defect the other
+#     four modules refused. Here a single-entry flow would cover the
+#     package BY ACCIDENT of today's graph, which is exactly why the
+#     release names all four: see tests/test_release_wiring.sh.
+#
+#   * `max = []` was measured too: it leaves value.capa, scan.capa and
+#     toml.capa at "OK - every declared capability ceiling holds" and
+#     refuses example.capa with "declares max=[] but its own code
+#     introduces 'Stdio'". example.capa is a module the README tells
+#     readers to run with `capa --run`, so an empty ceiling would either
+#     drop it from the release checks or ship a package whose documented
+#     command fails.
+#
+#   * Declaring NO ceiling at all, which is what v0.1.0 ships, was
+#     measured last and is the reason this table exists: on all four
+#     modules `capa --check-capabilities` prints "no package declares a
+#     [capabilities] ceiling; nothing to verify" and exits 0. A release
+#     step that always passes having inspected nothing is worse than an
+#     absent one, because the log reads like evidence.
+#
+# The bound is over the whole product, dependencies included, but here
+# there are no runtime dependencies for it to reach, so it bounds
+# exactly these four files.
+[capabilities]
+max = ["Stdio"]
 
 [dev-dependencies.capa_test]
 git = "https://github.com/nelsonduarte/capa_test"
