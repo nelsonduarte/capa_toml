@@ -44,7 +44,7 @@ fun test_fixture(t: Tester, stdio: Stdio)
 
     // Strings: literal (backslashes preserved), basic with `\U`/`\u`
     // escapes, multi-line basic with the line-ending backslash trim.
-    t.eq_str(stdio, "literal", str_at(root, "literal"), "C:\\Users\\nelso")
+    t.eq_str(stdio, "literal", str_at(root, "literal"), "C:\\Users\\noone")
     t.eq_int(stdio, "literal_bytes", byte_len(str_at(root, "literal")), 14)
     t.eq_int(stdio, "emoji_bytes", byte_len(str_at(root, "emoji")), 13)
     t.eq_int(stdio, "emoji_len", str_at(root, "emoji").length(), 9)

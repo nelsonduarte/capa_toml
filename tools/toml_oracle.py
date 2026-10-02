@@ -46,7 +46,7 @@ octperm = 0o755
 binflags = 0b1010
 temperature = 6.626e-34
 neg = -0.0
-literal = 'C:\\Users\\nelso'
+literal = 'C:\\Users\\noone'
 emoji = "party \\U0001F389 \\u00e9"
 multiline = \"\"\"
 first
